@@ -1,0 +1,10 @@
+servers: ["fixture=127.0.0.1:5353"]
+names: [example.test]
+record_types: [A, AAAA]
+transport: [udp, tcp, both]
+concurrency: 6
+requests: 60
+warmup: 6
+rate: 200
+timeout: 1s
+output: json

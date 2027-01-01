@@ -19,11 +19,12 @@ pub struct Target {
     pub address: SocketAddr,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Transport {
     Udp,
     Tcp,
+    Both,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -37,13 +38,20 @@ pub struct RunConfig {
     pub targets: Vec<Target>,
     pub names: Vec<Name>,
     pub record_types: Vec<RecordType>,
+    pub interface: Option<String>,
+    pub weights: Vec<u16>,
+    pub edns: bool,
+    pub recursion_desired: bool,
+    pub thresholds: Thresholds,
     pub transport: Transport,
+    pub worker_transports: Vec<Transport>,
     pub limit: RunLimit,
     pub concurrency: usize,
     pub rate: Option<u64>,
     pub timeout: Duration,
     pub warmup: u64,
     pub dnssec: bool,
+    pub experimental_tcp_nodelay: bool,
     pub edns_payload: u16,
     pub workers: usize,
     pub seed: u64,
@@ -66,7 +74,7 @@ impl RunConfig {
             raw_names.extend(read_names(path)?);
         }
         let names = parse_names(&raw_names)?;
-        let record_types = parse_record_types(&cli.record_types)?;
+        let (record_types, weights) = parse_mix(&cli.record_types)?;
 
         let limit = match (cli.requests, cli.duration.as_deref()) {
             (Some(_), Some(_)) => bail!("use either --requests or --duration, not both"),
@@ -80,19 +88,46 @@ impl RunConfig {
         let timeout = humantime::parse_duration(&cli.timeout)
             .with_context(|| format!("invalid --timeout {:?}", cli.timeout))?;
 
+        let (transport, worker_transports, workers) = match cli.transport.as_slice() {
+            [] => bail!("transport cannot be empty"),
+            [mode] => (
+                *mode,
+                vec![],
+                cli.workers.unwrap_or_else(crate::cli::default_workers),
+            ),
+            modes => {
+                let mode = if modes.iter().all(|t| *t == modes[0]) {
+                    modes[0]
+                } else {
+                    Transport::Both
+                };
+                (mode, modes.to_vec(), cli.workers.unwrap_or(modes.len()))
+            }
+        };
         let config = Self {
             targets,
             names,
             record_types,
-            transport: cli.transport,
+            interface: cli.interface.clone(),
+            weights,
+            edns: cli.edns,
+            recursion_desired: cli.recursion_desired,
+            thresholds: Thresholds {
+                max_error_percent: cli.max_error_percent,
+                max_p99_us: cli.max_p99_us,
+                min_qps: cli.min_qps,
+            },
+            transport,
+            worker_transports,
             limit,
             concurrency: cli.concurrency,
             rate: cli.rate,
             timeout,
             warmup: cli.warmup,
             dnssec: cli.dnssec,
+            experimental_tcp_nodelay: cli.experimental_tcp_nodelay,
             edns_payload: cli.edns_payload,
-            workers: cli.workers,
+            workers,
             seed: cli.seed,
         };
         config.validate()?;
@@ -100,6 +135,28 @@ impl RunConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.thresholds.validate()?;
+        if !self.edns && self.dnssec {
+            bail!("DNSSEC requires EDNS");
+        }
+        if !self.weights.is_empty()
+            && (self.weights.len() != self.record_types.len()
+                || self.weights.contains(&0)
+                || self.weights.iter().map(|&w| usize::from(w)).sum::<usize>() > 65535)
+        {
+            bail!("supply one positive weight per type, totaling at most 65535");
+        }
+        if !self.worker_transports.is_empty() {
+            if self.worker_transports.len() != self.workers {
+                bail!("--workers must match the number of transport entries");
+            }
+            if self.concurrency < self.workers {
+                bail!("--concurrency must cover every dedicated transport thread");
+            }
+        }
+        if self.experimental_tcp_nodelay && self.transport == Transport::Udp {
+            bail!("--experimental-tcp-nodelay requires TCP traffic");
+        }
         if self.targets.is_empty() {
             bail!("at least one --server LABEL=IP[:PORT] is required");
         }
@@ -242,4 +299,94 @@ pub fn all_record_types() -> Vec<RecordType> {
         IXFR, KEY, MX, NAPTR, NS, NSEC, NSEC3, NSEC3PARAM, NULL, OPENPGPKEY, PTR, RRSIG, SIG,
         SMIMEA, SOA, SRV, SSHFP, SVCB, TLSA, TSIG, TXT,
     ]
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Thresholds {
+    pub max_p99_us: Option<u64>,
+    pub max_error_percent: Option<f64>,
+    pub min_qps: Option<f64>,
+}
+impl Thresholds {
+    fn validate(&self) -> Result<()> {
+        if self
+            .max_error_percent
+            .is_some_and(|n| !(0.0..=100.0).contains(&n))
+        {
+            bail!("max-error-percent must be between 0 and 100");
+        }
+        if self.min_qps.is_some_and(|n| !n.is_finite() || n < 0.0) {
+            bail!("min-qps must be finite and nonnegative");
+        }
+        Ok(())
+    }
+}
+
+fn parse_mix(groups: &[String]) -> Result<(Vec<RecordType>, Vec<u16>)> {
+    if !groups.iter().any(|s| s.contains(':')) {
+        return Ok((parse_record_types(groups)?, vec![]));
+    }
+    let mut types = Vec::new();
+    let mut weights = Vec::new();
+    let mut seen = HashSet::new();
+    for item in groups.iter().flat_map(|s| s.split(',')) {
+        let (kind, weight) = item.split_once(':').unwrap_or((item, "1"));
+        let parsed = parse_record_types(&[kind.to_owned()])?;
+        if parsed.len() != 1 || !seen.insert(parsed[0]) {
+            bail!("weighted types must be unique and cannot include ALL");
+        }
+        types.push(parsed[0]);
+        weights.push(
+            weight
+                .trim()
+                .parse::<u16>()
+                .with_context(|| format!("invalid weight in {item:?}"))?,
+        );
+    }
+    Ok((types, weights))
+}
+
+impl RunConfig {
+    // Spread each type's slots evenly through the cycle. Stable ties preserve input order.
+    pub fn type_cycle(&self) -> Vec<RecordType> {
+        if self.weights.is_empty() {
+            return self.record_types.clone();
+        }
+        let mut slots = Vec::new();
+        for (&kind, &weight) in self.record_types.iter().zip(&self.weights) {
+            for i in 0..u64::from(weight) {
+                slots.push((((2 * i + 1) << 32) / u64::from(weight), kind));
+            }
+        }
+        slots.sort_by_key(|slot| slot.0);
+        slots.into_iter().map(|slot| slot.1).collect()
+    }
+}
+
+impl Thresholds {
+    pub fn check(&self, result: &crate::stats::TargetResult) -> Vec<String> {
+        let mut failures = Vec::new();
+        let name = &result.target.label;
+        if result.attempts == 0 {
+            failures.push(format!("{name}: no attempts"));
+        }
+        if let Some(limit) = self.max_p99_us
+            && result.latency.p99_us.is_none_or(|n| n > limit)
+        {
+            failures.push(format!("{name}: p99 missing or above {limit} us"));
+        }
+        let percent =
+            100.0 * (result.errors + result.timeouts) as f64 / result.attempts.max(1) as f64;
+        if let Some(limit) = self.max_error_percent
+            && percent > limit
+        {
+            failures.push(format!("{name}: {percent:.4}% errors exceeds {limit}%"));
+        }
+        if let Some(limit) = self.min_qps
+            && result.qps < limit
+        {
+            failures.push(format!("{name}: {:.2} QPS below {limit}", result.qps));
+        }
+        failures
+    }
 }

@@ -30,6 +30,175 @@ cargo build --release
 
 For the least client-side overhead, benchmark with the release binary.
 
+## Automate a workload
+
+Start with [examples/lab.yaml](examples/lab.yaml). It points at a loopback
+test fixture. Set the target and names to match your authorized test zone.
+Preview the resolved workload without opening sockets or writing results.
+
+```bash
+dnsblast --config examples/lab.yaml --dry-run
+dnsblast --config examples/lab.yaml --output-file baseline.json
+dnsblast --config examples/lab.yaml --dnssec --output-file signed.json
+dnsblast --config examples/lab.yaml --type DNSKEY,DS --dnssec --output-file keys.json
+dnsblast --config examples/lab.yaml --transport tcp --experimental-tcp-nodelay --output-file tcp.json
+```
+
+YAML keys use snake_case. Use lists for `servers`, `names`, and `record_types`.
+Other keys are `names_file`, `transport`, `requests`, `duration`, `concurrency`,
+`rate`, `timeout`, `warmup`, `dnssec`, `edns_payload`, `workers`, `seed`, `output`,
+`output_file`, and `experimental_tcp_nodelay`. Paths are relative to the
+working directory. Unknown keys fail. Explicit CLI options replace the
+corresponding YAML value, including entire lists. Names from `names_file`
+are still added to `names`. Either CLI run limit replaces both profile limits.
+Use `--dnssec=false` or `--experimental-tcp-nodelay=false` to disable an option.
+
+TCP_NODELAY is an opt-in TCP experiment. Compare against an otherwise
+identical TCP run with the option disabled. JSON records the effective
+setting. Dry runs print only the workload and skip output path checks.
+
+## Mix UDP and TCP across threads
+
+Use [examples/mixed.yaml](examples/mixed.yaml) for three dedicated worker
+threads. The following previews send no traffic.
+
+```bash
+dnsblast --config examples/mixed.yaml --dry-run
+dnsblast --config examples/mixed.yaml --transport both --workers 4 --dry-run
+dnsblast --config examples/mixed.yaml --transport udp,udp,tcp,both --dry-run
+```
+
+| CLI | YAML | Scheduling |
+| --- | --- | --- |
+| `--transport udp` | `transport: udp` | UDP only (default) |
+| `--transport tcp` | `transport: tcp` | Persistent TCP only |
+| `--transport both` | `transport: both` | Each in-flight query slot alternates UDP and TCP on a shared Tokio pool |
+| `--transport udp,tcp,both` | `transport: [udp, tcp, both]` | Separate UDP, TCP and alternating worker threads |
+
+A single mode uses `--workers` threads or the available parallelism by
+default. A list of two or more modes sets the thread count. If you also
+set `workers`, it must match the list length. Use at least one concurrency
+slot per dedicated thread. Matrix entries accept the same YAML forms.
+
+Each target uses the same IP and port for both protocols. Concurrency
+slots are assigned to dedicated threads in round-robin order. Each slot
+has at most one pending query. Dual slots alternate protocols, retaining
+their UDP sockets and TCP connections independently. Successive dual
+slots start on opposite protocols. TCP_NODELAY only affects TCP.
+
+Rate, warmup, request count and concurrency are shared across protocols per
+target. Each query uses one protocol. With six slots and the three-thread
+example above, two slots are UDP, two TCP and two alternating. Over 60
+measured requests that yields 30 UDP and 30 TCP. Fixed mixed runs assign
+request indices to slots in round-robin order, so small runs may skip slots
+and record types may correlate with the protocol. In timed runs, faster
+slots can complete more queries. Thread counts do not guarantee QPS ratios.
+
+JSON reports show `config.worker_transports` for explicit thread lists
+(empty for a shared pool), plus `results[].by_transport` with attempts,
+responses, successes, errors, timeouts, QPS, response Mbps and latency.
+Protocol rates use the same elapsed interval as the target total.
+Thresholds apply to the combined target results.
+
+## Weighted mixes and automated comparisons
+
+[examples/matrix.yaml](examples/matrix.yaml) compares seven cases, from
+plain UDP to TCP with TCP_NODELAY. It expects a local fixture on port 5353.
+Preview the entire matrix or filter it by name without sending traffic.
+
+```bash
+dnsblast --config examples/matrix.yaml --dry-run
+dnsblast --config examples/matrix.yaml --case dnssec --type A:7,AAAA:2,MX:1 --dry-run
+```
+
+With an authorized fixture available, omit `--dry-run` and use
+`--output-file comparison.json` to save the results. Cases run sequentially.
+Targets within one case still run concurrently. All selected cases are
+validated before the first query. Explicit flags override case values, then
+profile values, then built-in defaults. Each matrix entry needs a unique
+`name` and may override `record_types`, `transport`, `dnssec`, `edns`,
+`recursion_desired`, `edns_payload`, `experimental_tcp_nodelay`, `rate`,
+`concurrency`, and `workers`.
+
+- `--type A:7,AAAA:2,MX:1` distributes seven A, two AAAA and one MX
+  question over each ten-query cycle per name. A partial cycle can differ.
+  Weights are positive integers with a combined maximum of 65,535. Omitted
+  weights count as one. Weighted lists reject duplicates and ALL.
+  In JSON, `weights` aligns with `record_types`. An empty array means equal weights.
+- `--recursion-desired=false` clears RD. This changes the request and does
+  not guarantee an authoritative answer.
+- `--edns=false` omits OPT. DNSSEC requires EDNS. Both EDNS and RD default to true.
+- `--max-p99-us`, `--max-error-percent`, and `--min-qps` set optional limits
+  per target. Use `max_p99_us`, `max_error_percent`, and `min_qps` at the
+  top of YAML. Equality passes. Missing latency fails a configured p99 check.
+  Error percentage counts timeouts plus transport and protocol errors divided
+  by attempts. Inspect DNS response codes separately for SERVFAIL or REFUSED.
+- `telemetry.process_cpu_percent` measures process CPU on Linux and macOS.
+  One fully occupied core equals 100%. On Linux, `--interface lo` or YAML
+  `interface: lo` also reports interface-wide RX/TX bytes and drops from
+  /proc/net/dev. It observes all traffic on that interface and does not
+  select a route. Counters span the case including setup, warmup and merge.
+  Dry runs skip OS counter checks.
+
+A single run retains the original JSON layout and adds `telemetry` and
+`failures`. Matrix JSON wraps runs in `cases`, each with `name` and `run`,
+even when selecting one case. Check `cases[].run.failures` in CI.
+Exit 0 means all checks passed. Exit 1 indicates a threshold or completeness
+failure after reporting all cases. Exit 2 indicates an execution or input
+error. Ctrl-C stops the matrix and returns 130 after partial reporting.
+
+## Compare saved runs and export metrics
+
+Use Python 3.9+ with the standard library. These commands only read JSON.
+
+```bash
+python3 scripts/results.py current.json --baseline previous.json
+python3 scripts/results.py current.json --prometheus > dnsblast.prom
+```
+
+The comparison matches case names and target labels. It rejects missing
+targets or interrupted runs and lists changed configuration keys alongside
+the before and after values. Percentage changes use the earlier result
+as the denominator. A missing or zero baseline yields null. Review changed
+settings before treating a difference as a regression.
+
+Prometheus output is a snapshot of gauges with case and target labels.
+Latency is in seconds. The case failure gauge applies to the entire case.
+For a textfile collector, write to a temporary file and rename after success.
+
+## Isolated integration tests
+
+With Docker and a populated Cargo cache, run `scripts/test-container.sh`.
+Use `cargo fetch --locked` first if dependencies are missing. The script
+vendors locked sources offline and mounts only a temporary copy read-only.
+Docker may fetch the Rust image. The test container runs with
+`--network none` and opens only its own loopback fixtures. No host ports
+are published. The fixtures verify wire flags, counts and report behavior.
+They do not simulate a signed zone or measure physical link capacity.
+
+## Compare 1 Gb/s and 10 Gb/s links
+
+1. Establish a baseline with one target, one query type and a fixed rate.
+   Repeat with the same names and DO enabled, then test the production mix.
+   Check response codes, truncation and RRSIG counts to verify the workload.
+   EDNS is present in both modes. DNSSEC toggles DO.
+2. Compare `response_mbps` per target and per type in JSON. It uses parsed
+   DNS response bytes over the full measured interval, excluding framing,
+   headers and retries. For example, 100,000 responses/s averaging 500 bytes
+   yield 400 Mbps of DNS payload. That accounts for 40% of a nominal 1 Gb/s
+   link or 4% of 10 Gb/s. Check NIC counters for actual link usage.
+3. Vary one setting at a time. Estimate required concurrency from target
+   QPS times mean response time in seconds. Each UDP worker retains a
+   65,535-byte receive buffer after first use, about 64 MiB per 1,024
+   concurrent queries per target. Check generator CPU and socket drops
+   before attributing a plateau to the server. Compare worker counts
+   at fixed concurrency.
+4. Keep the highest repeatable rate that meets your latency and error
+   budget for each workload. The rate is paced on average per target,
+   including warmup in its own phase. Scheduling can produce short bursts.
+   Measured time includes socket setup and draining outstanding queries.
+   Warmup uses separate connections. Histogram setup and merging are excluded.
+
 ## Compare several DNS servers
 
 ```bash
@@ -180,7 +349,7 @@ The complete implementation contract is in [docs/SPEC.md](docs/SPEC.md).
 ```bash
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
-cargo test --all-targets
+scripts/test-container.sh
 cargo build --release
 ```
 

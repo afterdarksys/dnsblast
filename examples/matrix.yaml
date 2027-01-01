@@ -1,0 +1,27 @@
+servers: ["fixture=127.0.0.1:5353"]
+names: [example.test, www.example.test]
+record_types: ["A:7", "AAAA:2", "MX:1"]
+requests: 100
+warmup: 10
+rate: 100
+workers: 2
+concurrency: 4
+output: json
+max_error_percent: 0
+max_p99_us: 100000
+matrix:
+  - name: baseline
+  - name: authoritative
+    recursion_desired: false
+  - name: classic
+    edns: false
+  - name: dnssec
+    dnssec: true
+  - name: keys
+    record_types: [DNSKEY, DS]
+    dnssec: true
+  - name: tcp
+    transport: tcp
+  - name: tcp-nodelay
+    transport: tcp
+    experimental_tcp_nodelay: true

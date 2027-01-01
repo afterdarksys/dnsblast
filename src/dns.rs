@@ -28,12 +28,27 @@ pub fn build_query(
     dnssec: bool,
     edns_payload: u16,
 ) -> Result<Vec<u8>> {
+    encode_query(id, name, record_type, dnssec, Some(edns_payload), true)
+}
+
+pub fn encode_query(
+    id: u16,
+    name: &Name,
+    record_type: RecordType,
+    dnssec: bool,
+    edns_payload: Option<u16>,
+    recursion_desired: bool,
+) -> Result<Vec<u8>> {
     let mut message = Message::new(id, MessageType::Query, OpCode::Query);
-    message.metadata.recursion_desired = true;
+    message.metadata.recursion_desired = recursion_desired;
     message.add_query(Query::query(name.clone(), record_type));
-    let mut edns = Edns::new();
-    edns.set_max_payload(edns_payload).set_dnssec_ok(dnssec);
-    message.set_edns(edns);
+    if let Some(edns_payload) = edns_payload {
+        let mut edns = Edns::new();
+        edns.set_max_payload(edns_payload).set_dnssec_ok(dnssec);
+        message.set_edns(edns);
+    } else if dnssec {
+        bail!("DNSSEC requires EDNS");
+    }
     message.to_vec().context("failed to encode DNS query")
 }
 
@@ -68,19 +83,57 @@ pub fn inspect_response(expected_id: u16, wire: &[u8]) -> Result<ResponseObserva
 
 pub struct DnsClient {
     transport: Transport,
+    next_tcp: bool,
     target: SocketAddr,
     udp: Option<UdpSocket>,
     tcp: Option<TcpStream>,
+    nodelay: bool,
+    response: Vec<u8>,
+    frame: Vec<u8>,
 }
 
 impl DnsClient {
     pub fn new(transport: Transport, target: SocketAddr) -> Self {
         Self {
             transport,
+            next_tcp: transport == Transport::Tcp,
             target,
             udp: None,
             tcp: None,
+            nodelay: false,
+            response: Vec::new(),
+            frame: Vec::new(),
         }
+    }
+
+    pub(crate) fn start_with_tcp(mut self, tcp: bool) -> Self {
+        if self.transport == Transport::Both {
+            self.next_tcp = tcp;
+        }
+        self
+    }
+
+    pub(crate) fn next_transport(&self) -> Transport {
+        if self.next_tcp {
+            Transport::Tcp
+        } else {
+            Transport::Udp
+        }
+    }
+
+    pub(crate) fn invalidate_last(&mut self) {
+        if self.transport != Transport::Both {
+            self.invalidate();
+        } else if self.next_tcp {
+            self.udp = None;
+        } else {
+            self.tcp = None;
+        }
+    }
+
+    pub fn with_nodelay(mut self, enabled: bool) -> Self {
+        self.nodelay = enabled;
+        self
     }
 
     pub fn invalidate(&mut self) {
@@ -89,13 +142,22 @@ impl DnsClient {
     }
 
     pub async fn exchange(&mut self, query: &[u8]) -> io::Result<Vec<u8>> {
-        match self.transport {
-            Transport::Udp => self.exchange_udp(query).await,
-            Transport::Tcp => self.exchange_tcp(query).await,
+        Ok(self.exchange_buffered(query).await?.to_vec())
+    }
+
+    pub async fn exchange_buffered(&mut self, query: &[u8]) -> io::Result<&[u8]> {
+        let tcp = self.next_tcp;
+        if self.transport == Transport::Both {
+            self.next_tcp = !tcp;
+        }
+        if tcp {
+            self.exchange_tcp(query).await
+        } else {
+            self.exchange_udp(query).await
         }
     }
 
-    async fn exchange_udp(&mut self, query: &[u8]) -> io::Result<Vec<u8>> {
+    async fn exchange_udp(&mut self, query: &[u8]) -> io::Result<&[u8]> {
         if self.udp.is_none() {
             let bind = if self.target.is_ipv4() {
                 "0.0.0.0:0"
@@ -108,25 +170,33 @@ impl DnsClient {
         }
         let socket = self.udp.as_ref().expect("UDP socket was initialized");
         socket.send(query).await?;
-        let mut buffer = vec![0_u8; 65_535];
-        let received = socket.recv(&mut buffer).await?;
-        buffer.truncate(received);
-        Ok(buffer)
+        self.response.resize(65_535, 0);
+        let received = socket.recv(&mut self.response).await?;
+        Ok(&self.response[..received])
     }
 
-    async fn exchange_tcp(&mut self, query: &[u8]) -> io::Result<Vec<u8>> {
+    async fn exchange_tcp(&mut self, query: &[u8]) -> io::Result<&[u8]> {
         if self.tcp.is_none() {
-            self.tcp = Some(TcpStream::connect(self.target).await?);
+            let stream = TcpStream::connect(self.target).await?;
+            if self.nodelay {
+                stream.set_nodelay(true)?;
+            }
+            self.tcp = Some(stream);
         }
         let stream = self.tcp.as_mut().expect("TCP stream was initialized");
         let length = u16::try_from(query.len()).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "DNS query exceeds 65535 bytes")
         })?;
-        stream.write_all(&length.to_be_bytes()).await?;
-        stream.write_all(query).await?;
+        self.frame.clear();
+        self.frame.extend_from_slice(&length.to_be_bytes());
+        self.frame.extend_from_slice(query);
+        stream.write_all(&self.frame).await?;
         let response_length = stream.read_u16().await? as usize;
-        let mut response = vec![0_u8; response_length];
-        stream.read_exact(&mut response).await?;
+        if self.response.len() < response_length {
+            self.response.resize(response_length, 0);
+        }
+        let response = &mut self.response[..response_length];
+        stream.read_exact(response).await?;
         Ok(response)
     }
 }

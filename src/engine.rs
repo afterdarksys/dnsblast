@@ -17,8 +17,8 @@ use tokio::{
 };
 
 use crate::{
-    config::{RunConfig, RunLimit, Target, record_type_label},
-    dns::{DnsClient, build_query, inspect_response},
+    config::{RunConfig, RunLimit, Target, Transport, record_type_label},
+    dns::{DnsClient, encode_query, inspect_response},
     report::{RankingEntry, rank_results},
     stats::{Aggregate, TargetResult},
 };
@@ -28,7 +28,13 @@ pub struct ConfigSnapshot {
     pub targets: Vec<Target>,
     pub names: Vec<String>,
     pub record_types: Vec<String>,
+    pub interface: Option<String>,
+    pub weights: Vec<u16>,
+    pub edns: bool,
+    pub recursion_desired: bool,
+    pub thresholds: crate::config::Thresholds,
     pub transport: String,
+    pub worker_transports: Vec<Transport>,
     pub requests: Option<u64>,
     pub duration_ms: Option<u64>,
     pub concurrency: usize,
@@ -36,6 +42,7 @@ pub struct ConfigSnapshot {
     pub timeout_ms: u64,
     pub warmup: u64,
     pub dnssec: bool,
+    pub experimental_tcp_nodelay: bool,
     pub edns_payload: u16,
     pub workers: usize,
     pub seed: u64,
@@ -49,10 +56,95 @@ pub struct RunResult {
     pub results: Vec<TargetResult>,
     pub ranking: Vec<RankingEntry>,
     pub interrupted: bool,
+    pub telemetry: crate::telemetry::Telemetry,
+    pub failures: Vec<String>,
+}
+
+// Explicit mode lists own one single-worker runtime per entry. Drop may
+// happen in an async task, where waiting for runtime shutdown would panic.
+#[derive(Default)]
+struct Dedicated(Vec<tokio::runtime::Runtime>);
+impl Drop for Dedicated {
+    fn drop(&mut self) {
+        for runtime in self.0.drain(..) {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+struct Plan {
+    dedicated: Dedicated,
+    settings: RunConfig,
+    cycle: Vec<RecordType>,
+}
+impl Plan {
+    fn handle(&self, id: usize) -> tokio::runtime::Handle {
+        if self.dedicated.0.is_empty() {
+            tokio::runtime::Handle::current()
+        } else {
+            self.dedicated.0[id % self.workers].handle().clone()
+        }
+    }
+
+    fn client(&self, id: usize, target: &Target) -> DnsClient {
+        let mode = self
+            .worker_transports
+            .get(id % self.workers)
+            .copied()
+            .unwrap_or(self.transport);
+        // Stagger dual-mode lanes so both protocols can start immediately.
+        let dual_index = if self.worker_transports.is_empty() {
+            id
+        } else {
+            let dual_count =
+                |slice: &[Transport]| slice.iter().filter(|&&t| t == Transport::Both).count();
+            id / self.workers * dual_count(&self.worker_transports)
+                + dual_count(&self.worker_transports[..id % self.workers])
+        };
+        DnsClient::new(mode, target.address)
+            .start_with_tcp(dual_index % 2 == 1)
+            .with_nodelay(self.experimental_tcp_nodelay)
+    }
+
+    fn indices<'a>(
+        &self,
+        id: usize,
+        next: &'a AtomicU64,
+        fixed: bool,
+    ) -> impl Iterator<Item = u64> + 'a {
+        // Fixed mixed runs give every lane its own slots independent of latency.
+        let striped = fixed && self.transport == Transport::Both;
+        let mut slots = (id as u64..).step_by(self.concurrency);
+        std::iter::from_fn(move || {
+            if striped {
+                slots.next()
+            } else {
+                Some(next.fetch_add(1, Ordering::Relaxed))
+            }
+        })
+    }
+}
+
+impl std::ops::Deref for Plan {
+    type Target = RunConfig;
+    fn deref(&self) -> &Self::Target {
+        &self.settings
+    }
 }
 
 pub async fn run(config: RunConfig) -> Result<RunResult> {
     config.validate()?;
+    let mut dedicated = Dedicated::default();
+    for (id, mode) in config.worker_transports.iter().enumerate() {
+        dedicated.0.push(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .thread_name(format!("dns-{mode:?}-{id}"))
+                .enable_all()
+                .build()?,
+        );
+    }
+    let sample = crate::telemetry::Sample::start(config.interface.as_deref())?;
     let started_at = Utc::now();
     let cancelled = Arc::new(AtomicBool::new(false));
     let interrupted = Arc::new(AtomicBool::new(false));
@@ -67,7 +159,11 @@ pub async fn run(config: RunConfig) -> Result<RunResult> {
     });
 
     let barrier = Arc::new(Barrier::new(config.targets.len() + 1));
-    let config = Arc::new(config);
+    let config = Arc::new(Plan {
+        dedicated,
+        cycle: config.type_cycle(),
+        settings: config,
+    });
     let mut targets = JoinSet::new();
     for target in config.targets.iter().cloned() {
         let worker_config = Arc::clone(&config);
@@ -91,10 +187,27 @@ pub async fn run(config: RunConfig) -> Result<RunResult> {
     results.sort_by(|left, right| left.target.label.cmp(&right.target.label));
     let ranking = rank_results(&results);
 
+    let mut failures = Vec::new();
+    if results.len() != config.targets.len() {
+        failures.push("missing target results".into());
+    }
+    for result in &results {
+        failures.extend(config.thresholds.check(result));
+        if let RunLimit::Requests(expected) = config.limit
+            && expected != result.attempts
+        {
+            failures.push(format!(
+                "{}: expected {expected} attempts, got {}",
+                result.target.label, result.attempts
+            ));
+        }
+    }
     Ok(RunResult {
+        telemetry: sample.finish()?,
+        failures,
         schema_version: 1,
         started_at,
-        config: ConfigSnapshot::from(config.as_ref()),
+        config: ConfigSnapshot::from(&config.settings),
         results,
         ranking,
         interrupted: interrupted.load(Ordering::Relaxed),
@@ -103,18 +216,30 @@ pub async fn run(config: RunConfig) -> Result<RunResult> {
 
 async fn run_target(
     target: Target,
-    config: Arc<RunConfig>,
+    config: Arc<Plan>,
     barrier: Arc<Barrier>,
     cancelled: Arc<AtomicBool>,
 ) -> Result<TargetResult> {
     run_warmup(&target, &config, Arc::clone(&cancelled)).await;
-    barrier.wait().await;
-    let started = Instant::now();
     let next_index = Arc::new(AtomicU64::new(0));
     let shard_count = config.workers.min(config.concurrency).max(1);
-    let shards: Vec<_> = (0..shard_count)
-        .map(|_| Aggregate::new(&config.record_types).map(|value| Arc::new(Mutex::new(value))))
-        .collect::<Result<_>>()?;
+    let shards = (0..shard_count)
+        .map(|_| {
+            let buckets = match config.transport {
+                Transport::Udp => [Some(Aggregate::new(&config.record_types)?), None],
+                Transport::Tcp => [None, Some(Aggregate::new(&config.record_types)?)],
+                Transport::Both => [
+                    Some(Aggregate::new(&config.record_types)?),
+                    Some(Aggregate::new(&config.record_types)?),
+                ],
+            };
+            Ok(Arc::new(buckets.map(|bucket| bucket.map(Mutex::new))))
+        })
+        .collect::<Result<Vec<_>>>();
+    // All targets must reach the barrier even if histogram setup fails.
+    barrier.wait().await;
+    let shards = shards?;
+    let started = Instant::now();
     let mut workers = JoinSet::new();
 
     for worker_id in 0..config.concurrency {
@@ -123,18 +248,21 @@ async fn run_target(
         let worker_index = Arc::clone(&next_index);
         let worker_cancelled = Arc::clone(&cancelled);
         let worker_aggregate = Arc::clone(&shards[worker_id % shard_count]);
-        workers.spawn(async move {
-            run_worker(
-                worker_id,
-                worker_target,
-                worker_config,
-                worker_index,
-                worker_cancelled,
-                worker_aggregate,
-                started,
-            )
-            .await
-        });
+        workers.spawn_on(
+            async move {
+                run_worker(
+                    worker_id,
+                    worker_target,
+                    worker_config,
+                    worker_index,
+                    worker_cancelled,
+                    worker_aggregate,
+                    started,
+                )
+                .await
+            },
+            &config.handle(worker_id),
+        );
     }
 
     while let Some(joined) = workers.join_next().await {
@@ -144,65 +272,102 @@ async fn run_target(
             Err(error) => eprintln!("dnsblast: worker task for {} failed: {error}", target.label),
         }
     }
+    let elapsed = started.elapsed();
     let mut aggregate = Aggregate::new(&config.record_types)?;
-    for shard in shards {
-        let shard = shard
-            .lock()
-            .map_err(|_| anyhow::anyhow!("aggregation shard was poisoned"))?;
-        aggregate.merge(&shard)?;
+    let mut by_transport = std::collections::BTreeMap::new();
+    for (slot, label) in ["udp", "tcp"].into_iter().enumerate() {
+        if shards[0][slot].is_none() {
+            continue;
+        }
+        let mut protocol = Aggregate::new(&config.record_types)?;
+        for shard in &shards {
+            let bucket = shard[slot]
+                .as_ref()
+                .expect("configured protocol")
+                .lock()
+                .map_err(|_| anyhow::anyhow!("aggregation shard was poisoned"))?;
+            protocol.merge(&bucket)?;
+        }
+        by_transport.insert(label.to_owned(), protocol.summary(elapsed));
+        aggregate.merge(&protocol)?;
     }
-    Ok(aggregate.finish(target, started.elapsed()))
+    let mut result = aggregate.finish(target, elapsed);
+    result.by_transport = by_transport;
+    Ok(result)
 }
 
-async fn run_warmup(target: &Target, config: &RunConfig, cancelled: Arc<AtomicBool>) {
+async fn run_warmup(target: &Target, config: &Arc<Plan>, cancelled: Arc<AtomicBool>) {
     if config.warmup == 0 {
         return;
     }
     let next = Arc::new(AtomicU64::new(0));
     let mut workers = JoinSet::new();
+    let started = Instant::now();
     let worker_count = config.concurrency.min(config.warmup as usize);
     for worker_id in 0..worker_count {
         let target = target.clone();
-        let config = config.clone();
+        let config = Arc::clone(config);
         let next = Arc::clone(&next);
         let cancelled = Arc::clone(&cancelled);
-        workers.spawn(async move {
-            let mut client = DnsClient::new(config.transport, target.address);
-            loop {
-                if cancelled.load(Ordering::Acquire) {
-                    break;
+        let handle = config.handle(worker_id);
+        workers.spawn_on(
+            async move {
+                let mut client = config.client(worker_id, &target);
+                for index in config.indices(worker_id, &next, true) {
+                    if cancelled.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if index >= config.warmup {
+                        break;
+                    }
+                    if let Some(rate) = config.rate {
+                        let due = started + Duration::from_secs_f64(index as f64 / rate as f64);
+                        sleep_until_cancelled(TokioInstant::from_std(due), &cancelled).await;
+                        if cancelled.load(Ordering::Acquire) {
+                            break;
+                        }
+                    }
+                    let (name, record_type) = select_query(&config, index);
+                    let id = transaction_id(config.seed, worker_id, index);
+                    if let Ok(query) = encode_query(
+                        id,
+                        name,
+                        record_type,
+                        config.dnssec,
+                        config.edns.then_some(config.edns_payload),
+                        config.recursion_desired,
+                    ) && (!matches!(
+                        timeout(config.timeout, client.exchange_buffered(&query)).await,
+                        Ok(Ok(_))
+                    ) || matches!(record_type, RecordType::AXFR | RecordType::IXFR))
+                    {
+                        client.invalidate_last();
+                    }
                 }
-                let index = next.fetch_add(1, Ordering::Relaxed);
-                if index >= config.warmup {
-                    break;
-                }
-                let (name, record_type) = select_query(&config, index);
-                let id = transaction_id(config.seed, worker_id, index);
-                if let Ok(query) =
-                    build_query(id, name, record_type, config.dnssec, config.edns_payload)
-                    && timeout(config.timeout, client.exchange(&query))
-                        .await
-                        .is_err()
-                {
-                    client.invalidate();
-                }
-            }
-        });
+            },
+            &handle,
+        );
     }
     while workers.join_next().await.is_some() {}
 }
 
+type Shard = [Option<Mutex<Aggregate>>; 2];
+
 async fn run_worker(
     worker_id: usize,
     target: Target,
-    config: Arc<RunConfig>,
+    config: Arc<Plan>,
     next_index: Arc<AtomicU64>,
     cancelled: Arc<AtomicBool>,
-    aggregate: Arc<Mutex<Aggregate>>,
+    shard: Arc<Shard>,
     started: Instant,
 ) -> Result<()> {
-    let mut client = DnsClient::new(config.transport, target.address);
-    loop {
+    let mut client = config.client(worker_id, &target);
+    for index in config.indices(
+        worker_id,
+        &next_index,
+        matches!(config.limit, RunLimit::Requests(_)),
+    ) {
         if cancelled.load(Ordering::Acquire) {
             break;
         }
@@ -211,7 +376,6 @@ async fn run_worker(
         {
             break;
         }
-        let index = next_index.fetch_add(1, Ordering::Relaxed);
         if let RunLimit::Requests(requests) = config.limit
             && index >= requests
         {
@@ -237,7 +401,16 @@ async fn run_worker(
 
         let (name, record_type) = select_query(&config, index);
         let id = transaction_id(config.seed, worker_id, index);
-        let query = match build_query(id, name, record_type, config.dnssec, config.edns_payload) {
+        let slot = usize::from(client.next_transport() == Transport::Tcp);
+        let aggregate = shard[slot].as_ref().expect("configured protocol");
+        let query = match encode_query(
+            id,
+            name,
+            record_type,
+            config.dnssec,
+            config.edns.then_some(config.edns_payload),
+            config.recursion_desired,
+        ) {
             Ok(query) => query,
             Err(_) => {
                 aggregate
@@ -249,41 +422,44 @@ async fn run_worker(
         };
         let sent = query.len() as u64;
         let query_started = Instant::now();
-        match timeout(config.timeout, client.exchange(&query)).await {
+        match timeout(config.timeout, client.exchange_buffered(&query)).await {
             Err(_) => {
-                client.invalidate();
+                client.invalidate_last();
                 aggregate
                     .lock()
                     .map_err(|_| anyhow::anyhow!("aggregation shard was poisoned"))?
                     .record_timeout(record_type, sent);
             }
             Ok(Err(_)) => {
-                client.invalidate();
+                client.invalidate_last();
                 aggregate
                     .lock()
                     .map_err(|_| anyhow::anyhow!("aggregation shard was poisoned"))?
                     .record_error(record_type, sent);
             }
-            Ok(Ok(response)) => match inspect_response(id, &response) {
-                Ok(observation) => aggregate
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("aggregation shard was poisoned"))?
-                    .record_response(
-                        record_type,
-                        query_started
-                            .elapsed()
-                            .as_micros()
-                            .min(u128::from(u64::MAX)) as u64,
-                        sent,
-                        response.len() as u64,
-                        &observation.response_code,
-                        observation.truncated,
-                        observation.authenticated_data,
-                        observation.dnssec_records,
-                        observation.rrsig_response,
-                    ),
+            Ok(Ok(response)) => match inspect_response(id, response) {
+                Ok(observation) => {
+                    let latency_us = query_started
+                        .elapsed()
+                        .as_micros()
+                        .min(u128::from(u64::MAX)) as u64;
+                    aggregate
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("aggregation shard was poisoned"))?
+                        .record_response(
+                            record_type,
+                            latency_us,
+                            sent,
+                            response.len() as u64,
+                            &observation.response_code,
+                            observation.truncated,
+                            observation.authenticated_data,
+                            observation.dnssec_records,
+                            observation.rrsig_response,
+                        )
+                }
                 Err(_) => {
-                    client.invalidate();
+                    client.invalidate_last();
                     aggregate
                         .lock()
                         .map_err(|_| anyhow::anyhow!("aggregation shard was poisoned"))?
@@ -295,7 +471,7 @@ async fn run_worker(
             // Zone transfers can contain multiple framed responses. This benchmark records
             // the first response and reconnects so transfer frames cannot leak into the
             // next request on a persistent TCP connection.
-            client.invalidate();
+            client.invalidate_last();
         }
     }
     Ok(())
@@ -311,12 +487,12 @@ async fn sleep_until_cancelled(due: TokioInstant, cancelled: &AtomicBool) {
     }
 }
 
-fn select_query(config: &RunConfig, index: u64) -> (&hickory_proto::rr::Name, RecordType) {
-    let combinations = (config.names.len() * config.record_types.len()) as u64;
+fn select_query(config: &Plan, index: u64) -> (&hickory_proto::rr::Name, RecordType) {
+    let combinations = (config.names.len() * config.cycle.len()) as u64;
     let selected = (index.wrapping_add(config.seed) % combinations) as usize;
-    let name_index = selected / config.record_types.len();
-    let type_index = selected % config.record_types.len();
-    (&config.names[name_index], config.record_types[type_index])
+    let name_index = selected / config.cycle.len();
+    let type_index = selected % config.cycle.len();
+    (&config.names[name_index], config.cycle[type_index])
 }
 
 fn transaction_id(seed: u64, worker_id: usize, index: u64) -> u16 {
@@ -337,6 +513,11 @@ impl From<&RunConfig> for ConfigSnapshot {
         };
         Self {
             targets: config.targets.clone(),
+            interface: config.interface.clone(),
+            weights: config.weights.clone(),
+            edns: config.edns,
+            recursion_desired: config.recursion_desired,
+            thresholds: config.thresholds.clone(),
             names: config.names.iter().map(ToString::to_string).collect(),
             record_types: config
                 .record_types
@@ -347,8 +528,10 @@ impl From<&RunConfig> for ConfigSnapshot {
             transport: match config.transport {
                 crate::config::Transport::Udp => "udp",
                 crate::config::Transport::Tcp => "tcp",
+                Transport::Both => "both",
             }
             .to_owned(),
+            worker_transports: config.worker_transports.clone(),
             requests,
             duration_ms,
             concurrency: config.concurrency,
@@ -356,6 +539,7 @@ impl From<&RunConfig> for ConfigSnapshot {
             timeout_ms: config.timeout.as_millis().min(u128::from(u64::MAX)) as u64,
             warmup: config.warmup,
             dnssec: config.dnssec,
+            experimental_tcp_nodelay: config.experimental_tcp_nodelay,
             edns_payload: config.edns_payload,
             workers: config.workers,
             seed: config.seed,

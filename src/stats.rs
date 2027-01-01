@@ -26,6 +26,7 @@ pub struct TypeResult {
     pub successes: u64,
     pub timeouts: u64,
     pub errors: u64,
+    pub response_mbps: f64,
     pub qps: f64,
     pub latency: LatencySummary,
 }
@@ -47,7 +48,9 @@ pub struct TargetResult {
     pub bytes_received: u64,
     pub response_codes: BTreeMap<String, u64>,
     pub latency: LatencySummary,
+    pub response_mbps: f64,
     pub qps: f64,
+    pub by_transport: BTreeMap<String, TypeResult>,
     pub by_record_type: BTreeMap<String, TypeResult>,
 }
 
@@ -69,7 +72,9 @@ impl TargetResult {
             bytes_received: 0,
             response_codes: BTreeMap::new(),
             latency: empty_latency(),
+            response_mbps: 0.0,
             qps,
+            by_transport: BTreeMap::new(),
             by_record_type: BTreeMap::new(),
         }
     }
@@ -77,14 +82,14 @@ impl TargetResult {
 
 pub struct Aggregate {
     total: Bucket,
-    by_type: BTreeMap<String, Bucket>,
+    by_type: BTreeMap<RecordType, Bucket>,
 }
 
 impl Aggregate {
     pub fn new(record_types: &[RecordType]) -> Result<Self> {
         let mut by_type = BTreeMap::new();
         for record_type in record_types {
-            by_type.insert(record_type_label(*record_type), Bucket::new()?);
+            by_type.insert(*record_type, Bucket::new()?);
         }
         Ok(Self {
             total: Bucket::new()?,
@@ -115,7 +120,7 @@ impl Aggregate {
             dnssec_records,
             rrsig_response,
         );
-        if let Some(bucket) = self.by_type.get_mut(&record_type_label(record_type)) {
+        if let Some(bucket) = self.by_type.get_mut(&record_type) {
             bucket.record_response(
                 latency_us,
                 bytes_sent,
@@ -131,14 +136,14 @@ impl Aggregate {
 
     pub fn record_timeout(&mut self, record_type: RecordType, bytes_sent: u64) {
         self.total.record_timeout(bytes_sent);
-        if let Some(bucket) = self.by_type.get_mut(&record_type_label(record_type)) {
+        if let Some(bucket) = self.by_type.get_mut(&record_type) {
             bucket.record_timeout(bytes_sent);
         }
     }
 
     pub fn record_error(&mut self, record_type: RecordType, bytes_sent: u64) {
         self.total.record_error(bytes_sent);
-        if let Some(bucket) = self.by_type.get_mut(&record_type_label(record_type)) {
+        if let Some(bucket) = self.by_type.get_mut(&record_type) {
             bucket.record_error(bytes_sent);
         }
     }
@@ -153,6 +158,10 @@ impl Aggregate {
         Ok(())
     }
 
+    pub fn summary(&self, elapsed: Duration) -> TypeResult {
+        self.total.summary(elapsed.as_secs_f64())
+    }
+
     pub fn finish(self, target: Target, elapsed: Duration) -> TargetResult {
         let seconds = elapsed.as_secs_f64();
         let latency = self.total.latency_summary();
@@ -164,25 +173,7 @@ impl Aggregate {
         let by_record_type = self
             .by_type
             .into_iter()
-            .map(|(name, bucket)| {
-                let type_qps = if seconds > 0.0 {
-                    bucket.responses as f64 / seconds
-                } else {
-                    0.0
-                };
-                (
-                    name,
-                    TypeResult {
-                        attempts: bucket.attempts,
-                        responses: bucket.responses,
-                        successes: bucket.successes,
-                        timeouts: bucket.timeouts,
-                        errors: bucket.errors,
-                        qps: type_qps,
-                        latency: bucket.latency_summary(),
-                    },
-                )
-            })
+            .map(|(name, bucket)| (record_type_label(name), bucket.summary(seconds)))
             .collect();
         TargetResult {
             target,
@@ -198,9 +189,11 @@ impl Aggregate {
             dnssec_records: self.total.dnssec_records,
             bytes_sent: self.total.bytes_sent,
             bytes_received: self.total.bytes_received,
+            response_mbps: self.total.response_mbps(seconds),
             response_codes: self.total.response_codes,
             latency,
             qps,
+            by_transport: BTreeMap::new(),
             by_record_type,
         }
     }
@@ -223,6 +216,31 @@ struct Bucket {
 }
 
 impl Bucket {
+    fn summary(&self, seconds: f64) -> TypeResult {
+        TypeResult {
+            attempts: self.attempts,
+            responses: self.responses,
+            successes: self.successes,
+            timeouts: self.timeouts,
+            errors: self.errors,
+            response_mbps: self.response_mbps(seconds),
+            qps: if seconds > 0.0 {
+                self.responses as f64 / seconds
+            } else {
+                0.0
+            },
+            latency: self.latency_summary(),
+        }
+    }
+
+    fn response_mbps(&self, seconds: f64) -> f64 {
+        if seconds > 0.0 {
+            self.bytes_received as f64 * 8.0 / seconds / 1e6
+        } else {
+            0.0
+        }
+    }
+
     fn new() -> Result<Self> {
         Ok(Self {
             attempts: 0,
@@ -269,10 +287,11 @@ impl Bucket {
         self.dnssec_records = self.dnssec_records.saturating_add(dnssec_records);
         self.bytes_sent = self.bytes_sent.saturating_add(bytes_sent);
         self.bytes_received = self.bytes_received.saturating_add(bytes_received);
-        *self
-            .response_codes
-            .entry(response_code.to_owned())
-            .or_default() += 1;
+        if let Some(count) = self.response_codes.get_mut(response_code) {
+            *count += 1;
+        } else {
+            self.response_codes.insert(response_code.to_owned(), 1);
+        }
         let clamped = latency_us.clamp(1, MAX_LATENCY_US);
         let _ = self.histogram.record(clamped);
     }

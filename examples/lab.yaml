@@ -1,0 +1,14 @@
+servers: ["lab=127.0.0.1:5353"]
+names: [example.test, www.example.test]
+record_types: [A, AAAA]
+transport: udp
+duration: 15s
+rate: 1000
+concurrency: 32
+workers: 2
+warmup: 100
+timeout: 2s
+dnssec: false
+edns_payload: 1232
+experimental_tcp_nodelay: false
+output: json

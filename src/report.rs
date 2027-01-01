@@ -38,26 +38,55 @@ pub fn rank_results(results: &[TargetResult]) -> Vec<RankingEntry> {
 }
 
 pub fn emit(result: &RunResult, format: OutputFormat, output_file: Option<&Path>) -> Result<()> {
-    match format {
-        OutputFormat::Stdout => {
-            if output_file.is_some() {
-                bail!("--output-file is supported with --output json or --output log");
-            }
-            print!("{}", render_human(result));
+    write_report(result, format, output_file, || render_human(result))
+}
+
+#[derive(Serialize)]
+pub struct NamedCase<T> {
+    pub name: String,
+    pub run: T,
+}
+
+#[derive(Serialize)]
+pub struct Matrix<T> {
+    pub schema_version: u32,
+    pub cases: Vec<NamedCase<T>>,
+}
+
+pub fn emit_matrix(
+    matrix: &Matrix<RunResult>,
+    format: OutputFormat,
+    output_file: Option<&Path>,
+) -> Result<()> {
+    write_report(matrix, format, output_file, || {
+        let mut text = String::new();
+        for case in &matrix.cases {
+            let _ = writeln!(text, "Case {}\n{}", case.name, render_human(&case.run));
         }
-        OutputFormat::Json => {
-            let rendered =
-                serde_json::to_string_pretty(result).context("failed to serialize JSON results")?;
-            if let Some(path) = output_file {
-                atomic_write(path, format!("{rendered}\n").as_bytes())?;
-            } else {
-                println!("{rendered}");
-            }
+        text
+    })
+}
+
+fn write_report(
+    result: &impl Serialize,
+    format: OutputFormat,
+    output_file: Option<&Path>,
+    human: impl FnOnce() -> String,
+) -> Result<()> {
+    let rendered = match format {
+        OutputFormat::Json => format!("{}\n", serde_json::to_string_pretty(result)?),
+        OutputFormat::Stdout if output_file.is_some() => {
+            bail!("--output-file requires json or log")
         }
-        OutputFormat::Log => {
-            let path = output_file.context("--output log requires --output-file PATH")?;
-            atomic_write(path, render_human(result).as_bytes())?;
+        OutputFormat::Log if output_file.is_none() => {
+            bail!("--output log requires --output-file PATH")
         }
+        _ => human(),
+    };
+    if let Some(path) = output_file {
+        atomic_write(path, rendered.as_bytes())?;
+    } else {
+        print!("{rendered}");
     }
     Ok(())
 }
@@ -75,7 +104,10 @@ pub fn validate_output(format: OutputFormat, output_file: Option<&Path>) -> Resu
     let Some(path) = output_file else {
         return Ok(());
     };
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     if !parent.is_dir() {
         bail!("output directory {} does not exist", parent.display());
     }
@@ -129,17 +161,31 @@ pub fn render_human(result: &RunResult) -> String {
     for item in &result.results {
         let _ = writeln!(
             output,
-            "\n{} ({}) — elapsed {:.3}s, bytes sent/received {}/{}, TC {}, AD {}, RRSIG responses {}, DNSSEC records {}",
+            "\n{} ({}) — elapsed {:.3}s, bytes sent/received {}/{}, DNS responses {:.2} Mbps, TC {}, AD {}, RRSIG responses {}, DNSSEC records {}",
             item.target.label,
             item.target.address,
             item.elapsed_ms as f64 / 1_000.0,
             item.bytes_sent,
             item.bytes_received,
+            item.response_mbps,
             item.truncated,
             item.authenticated_data,
             item.rrsig_responses,
             item.dnssec_records,
         );
+        for (mode, stats) in &item.by_transport {
+            let _ = writeln!(
+                output,
+                "  {}: {:.2} QPS, {} attempts, {} replies, {} timeouts, {} errors, p99 {} us",
+                mode.to_uppercase(),
+                stats.qps,
+                stats.attempts,
+                stats.responses,
+                stats.timeouts,
+                stats.errors,
+                display_latency(stats.latency.p99_us)
+            );
+        }
         let codes = item
             .response_codes
             .iter()
@@ -171,6 +217,22 @@ pub fn render_human(result: &RunResult) -> String {
             }
         }
     }
+    if let Some(cpu) = result.telemetry.process_cpu_percent {
+        let _ = writeln!(
+            output,
+            "Generator CPU {cpu:.1}% including warmup (100% = one core)"
+        );
+    }
+    if let Some(net) = &result.telemetry.network {
+        let _ = writeln!(
+            output,
+            "{} including warmup: RX/TX bytes {}/{}, drops {}/{}",
+            net.interface, net.rx_bytes, net.tx_bytes, net.rx_drops, net.tx_drops
+        );
+    }
+    for message in &result.failures {
+        let _ = writeln!(output, "FAIL {message}");
+    }
     if result.interrupted {
         let _ = writeln!(
             output,
@@ -185,7 +247,10 @@ fn display_latency(value: Option<u64>) -> String {
 }
 
 fn atomic_write(path: &Path, content: &[u8]) -> Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let file_name = path
         .file_name()
         .context("output path must include a file name")?
