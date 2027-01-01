@@ -29,6 +29,7 @@ fn config(targets: Vec<Target>, transport: Transport, requests: u64) -> RunConfi
         record_types: vec![RecordType::A, RecordType::AAAA],
         transport,
         worker_transports: vec![],
+        secure: Default::default(),
         limit: RunLimit::Requests(requests),
         concurrency: 4,
         rate: None,

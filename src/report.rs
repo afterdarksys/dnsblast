@@ -186,6 +186,26 @@ pub fn render_human(result: &RunResult) -> String {
                 display_latency(stats.latency.p99_us)
             );
         }
+        for (mode, stats) in &item.connections {
+            let _ = writeln!(
+                output,
+                "  {mode} connections {}/{}, reused queries {}, total setup {} us, total handshake {} us",
+                stats.connections,
+                stats.setup_attempts,
+                stats.reused_queries,
+                stats.setup_us,
+                stats.handshake_us
+            );
+            let _ = writeln!(
+                output,
+                "    p99 first/reused {} / {} us",
+                display_latency(stats.first_query_latency.as_ref().and_then(|v| v.p99_us)),
+                display_latency(stats.reused_query_latency.as_ref().and_then(|v| v.p99_us))
+            );
+            if let Some(error) = &stats.first_error {
+                let _ = writeln!(output, "    first error: {error}");
+            }
+        }
         let codes = item
             .response_codes
             .iter()

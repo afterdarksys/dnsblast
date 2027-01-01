@@ -1,0 +1,17 @@
+# This example requires your own loopback fixture with a trusted certificate.
+servers: ["fixture=127.0.0.1"]
+names: [example.test]
+transport: [dot, doh, doq, doh3]
+tls:
+  server_name: resolver.test
+  verify_certificate: true
+  # ca_file: ./lab-ca.pem
+doh:
+  path: /dns-query
+  method: POST
+requests: 16
+concurrency: 4
+rate: 20
+timeout: 3s
+max_error_percent: 0
+output: json

@@ -8,7 +8,7 @@ straightforward.
 It supports:
 
 - simultaneous named targets with independent concurrency and rate limits;
-- UDP and persistent TCP workers;
+- UDP, TCP, DoT, DoH over HTTP/2, DoQ and DoH over HTTP/3 workers;
 - fixed-request and fixed-duration runs;
 - individual, repeated, comma-delimited, or `ALL` record types;
 - EDNS DNSSEC OK queries and AD, RRSIG, and DNSSEC-record observations;
@@ -45,7 +45,7 @@ dnsblast --config examples/lab.yaml --transport tcp --experimental-tcp-nodelay -
 ```
 
 YAML keys use snake_case. Use lists for `servers`, `names`, and `record_types`.
-Other keys are `names_file`, `transport`, `requests`, `duration`, `concurrency`,
+Core settings include `names_file`, `transport`, `requests`, `duration`, `concurrency`,
 `rate`, `timeout`, `warmup`, `dnssec`, `edns_payload`, `workers`, `seed`, `output`,
 `output_file`, and `experimental_tcp_nodelay`. Paths are relative to the
 working directory. Unknown keys fail. Explicit CLI options replace the
@@ -84,7 +84,7 @@ Each target uses the same IP and port for both protocols. Concurrency
 slots are assigned to dedicated threads in round-robin order. Each slot
 has at most one pending query. Dual slots alternate protocols, retaining
 their UDP sockets and TCP connections independently. Successive dual
-slots start on opposite protocols. TCP_NODELAY only affects TCP.
+slots start on opposite protocols. TCP_NODELAY affects TCP, DoT and HTTP/2.
 
 Rate, warmup, request count and concurrency are shared across protocols per
 target. Each query uses one protocol. With six slots and the three-thread
@@ -99,6 +99,91 @@ JSON reports show `config.worker_transports` for explicit thread lists
 responses, successes, errors, timeouts, QPS, response Mbps and latency.
 Protocol rates use the same elapsed interval as the target total.
 Thresholds apply to the combined target results.
+
+## Encrypted DNS
+
+[examples/encrypted.yaml](examples/encrypted.yaml) uses one dedicated thread
+per encrypted protocol. You can also select a single mode, mix encrypted
+and plain worker threads, or set the transport separately in each matrix
+case. These commands only preview the resolved configuration.
+
+```bash
+dnsblast --config examples/encrypted.yaml --dry-run
+dnsblast --config examples/encrypted.yaml --transport doh3 --doh-method get --dry-run
+dnsblast --config examples/encrypted.yaml --transport udp,tcp,dot,doh,doq,doh3 --concurrency 6 --dry-run
+```
+
+| Mode | Protocol | Default port | Port flag |
+| --- | --- | --- | --- |
+| `dot` | [DNS over TLS](https://www.rfc-editor.org/rfc/rfc7858.html) | TCP 853 | `--dot-port` |
+| `doh` | [DNS over HTTPS](https://www.rfc-editor.org/rfc/rfc8484.html) using HTTP/2 | TCP 443 | `--doh-port` |
+| `doq` | [DNS over QUIC](https://www.rfc-editor.org/rfc/rfc9250.html) | UDP 853 | `--doq-port` |
+| `doh3` | DNS over HTTPS using [HTTP/3](https://www.rfc-editor.org/rfc/rfc9114.html) | UDP 443 | `--doh3-port` |
+
+A protocol port override takes precedence over an explicit server port,
+which takes precedence over the default. Omit the port in `--server` to
+use the defaults. The YAML equivalents are `dot_port`, `doh_port`,
+`doq_port` and `doh3_port`. In a mixed report, read
+`config.secure.ports` for the mapping by target label and protocol.
+The single address in the target summary uses the first protocol's port.
+`both` continues to mean UDP and TCP only.
+
+### Certificate and HTTP settings
+
+The client connects directly to the configured IP. Set `--tls-server-name`
+to supply the certificate name, TLS SNI and HTTP authority. Otherwise the
+certificate must cover the target IP. The same override applies to every
+target in the run. No hostname lookup, proxy, redirect, or plaintext fallback
+is used. Verification is mandatory. The default trust store uses the
+bundled WebPKI roots. `--tls-ca-file` replaces them with the PEM certificates
+in the specified file. The rustls ring backend supports classical key exchange.
+
+For a private lab, add the following to a profile and supply the lab CA file.
+
+```yaml
+tls:
+  server_name: resolver.test
+  ca_file: ./lab-ca.pem
+  verify_certificate: true
+doh:
+  path: /dns-query
+  method: POST
+```
+
+`--doh-path` takes an absolute path without a query or fragment.
+`--doh-method` selects GET or POST for both HTTP versions. POST is the
+default. GET places the encoded DNS message in the request URL, where it
+may appear in server logs. DoH accepts successful responses with the
+`application/dns-message` media type. DoQ uses the fixed `doq` ALPN and
+requires a single length-prefixed response per stream. Multi-message
+transfers are outside the encrypted benchmark's scope.
+
+### Reading connection measurements
+
+Each concurrency slot owns a persistent connection. HTTP/2, HTTP/3 and
+DoQ open one stream per query, with one outstanding exchange per slot.
+Increasing concurrency opens more connections. The timeout includes setup
+and the entire exchange. A failed connection is discarded. The next query
+can reconnect. An encrypted protocol with setup attempts and no parsed
+responses fails the case, even if other protocols succeeded.
+
+`results[].connections` breaks down the measured phase by encrypted mode.
+
+- `setup_attempts` counts connection attempts. `connections` counts completed
+  setups. `reused_queries` counts attempts on an existing connection.
+- `setup_us` sums completed connection setup times, including handshake
+  and protocol initialization. `handshake_us` sums completed TLS or QUIC
+  handshake times. Both sums can exceed elapsed time across concurrent slots.
+- `first_query_latency` includes setup and `reused_query_latency` covers later
+  queries on established connections. Both use parsed responses and report
+  microseconds. Missing samples yield null. Neither metric indicates DNS cache state.
+- `resumed_handshakes` counts TLS resumptions observed for DoT and HTTP/2.
+  It is null for QUIC transports or when no TLS handshake completed.
+  Warmup uses separate connections and may populate the same target's
+  session cache. `first_error` captures a transport diagnostic when available.
+
+The existing process CPU metric includes all client work. Payload Mbps
+excludes TLS, QUIC and HTTP framing. Use interface counters for link totals.
 
 ## Weighted mixes and automated comparisons
 
@@ -173,7 +258,8 @@ Use `cargo fetch --locked` first if dependencies are missing. The script
 vendors locked sources offline and mounts only a temporary copy read-only.
 Docker may fetch the Rust image. The test container runs with
 `--network none` and opens only its own loopback fixtures. No host ports
-are published. The fixtures verify wire flags, counts and report behavior.
+are published. The fixtures generate a temporary CA and server certificate, verify all six
+protocols, exercise certificate rejection, and check wire flags and reports.
 They do not simulate a signed zone or measure physical link capacity.
 
 ## Compare 1 Gb/s and 10 Gb/s links

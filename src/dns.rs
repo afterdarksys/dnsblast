@@ -84,6 +84,7 @@ pub fn inspect_response(expected_id: u16, wire: &[u8]) -> Result<ResponseObserva
 pub struct DnsClient {
     transport: Transport,
     next_tcp: bool,
+    secure: Option<Box<crate::secure::Client>>,
     target: SocketAddr,
     udp: Option<UdpSocket>,
     tcp: Option<TcpStream>,
@@ -96,6 +97,7 @@ impl DnsClient {
     pub fn new(transport: Transport, target: SocketAddr) -> Self {
         Self {
             transport,
+            secure: None,
             next_tcp: transport == Transport::Tcp,
             target,
             udp: None,
@@ -103,6 +105,28 @@ impl DnsClient {
             nodelay: false,
             response: Vec::new(),
             frame: Vec::new(),
+        }
+    }
+
+    pub(crate) fn with_secure(mut self, settings: std::sync::Arc<crate::secure::Settings>) -> Self {
+        self.secure = Some(Box::new(crate::secure::Client::new(settings, self.target)));
+        self
+    }
+    pub(crate) fn stats(self) -> Option<(Transport, crate::secure::ConnectionStats)> {
+        self.secure.map(|client| (self.transport, client.stats))
+    }
+    pub(crate) fn reusing_session(&self) -> Option<bool> {
+        self.secure.as_ref().map(|client| client.established())
+    }
+
+    pub(crate) fn query_id(&self, id: u16) -> u16 {
+        if matches!(
+            self.transport,
+            Transport::Doq | Transport::Doh | Transport::Doh3
+        ) {
+            0
+        } else {
+            id
         }
     }
 
@@ -114,6 +138,9 @@ impl DnsClient {
     }
 
     pub(crate) fn next_transport(&self) -> Transport {
+        if self.transport.encrypted() {
+            return self.transport;
+        }
         if self.next_tcp {
             Transport::Tcp
         } else {
@@ -139,6 +166,9 @@ impl DnsClient {
     pub fn invalidate(&mut self) {
         self.udp = None;
         self.tcp = None;
+        if let Some(client) = &mut self.secure {
+            client.reset();
+        }
     }
 
     pub async fn exchange(&mut self, query: &[u8]) -> io::Result<Vec<u8>> {
@@ -146,6 +176,22 @@ impl DnsClient {
     }
 
     pub async fn exchange_buffered(&mut self, query: &[u8]) -> io::Result<&[u8]> {
+        if self.transport.encrypted() {
+            let client = self.secure.as_mut().ok_or_else(|| {
+                io::Error::other("encrypted transport requires configured credentials")
+            })?;
+            if let Err(error) = client
+                .exchange(query, &mut self.response, self.nodelay)
+                .await
+            {
+                client
+                    .stats
+                    .first_error
+                    .get_or_insert_with(|| format!("{error:#}"));
+                return Err(io::Error::other(error));
+            }
+            return Ok(&self.response);
+        }
         let tcp = self.next_tcp;
         if self.transport == Transport::Both {
             self.next_tcp = !tcp;

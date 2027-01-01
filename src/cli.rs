@@ -38,6 +38,39 @@ pub enum OutputFormat {
     long_about = "Pummel one or more authorized DNS servers with the same query plan and compare throughput, latency, errors, response codes, and DNSSEC behavior."
 )]
 pub struct Cli {
+    #[arg(skip)]
+    pub tls: crate::secure::Tls,
+    #[arg(skip)]
+    pub doh: crate::secure::Doh,
+    /// Certificate identity and HTTP authority, independent of the target IP
+    #[arg(long)]
+    #[serde(skip)]
+    pub tls_server_name: Option<String>,
+    /// Trust only the PEM CA certificates in this file
+    #[arg(long)]
+    #[serde(skip)]
+    pub tls_ca_file: Option<PathBuf>,
+    /// HTTPS endpoint path (default /dns-query)
+    #[arg(long)]
+    #[serde(skip)]
+    pub doh_path: Option<String>,
+    /// HTTP method for both DoH variants (default POST)
+    #[arg(long, value_enum, ignore_case = true)]
+    #[serde(skip)]
+    pub doh_method: Option<crate::secure::Method>,
+    /// Override the DNS over TLS port
+    #[arg(long)]
+    pub dot_port: Option<u16>,
+    /// Override the DNS over HTTP/2 port
+    #[arg(long)]
+    pub doh_port: Option<u16>,
+    /// Override the DNS over QUIC port
+    #[arg(long)]
+    pub doq_port: Option<u16>,
+    /// Override the DNS over HTTP/3 port
+    #[arg(long)]
+    pub doh3_port: Option<u16>,
+
     /// Observe Linux interface byte/drop counters without changing routing
     #[arg(long)]
     pub interface: Option<String>,
@@ -200,7 +233,13 @@ impl Cli {
                 $(if !explicit(stringify!($field)) { cli.$field = profile.$field; })*
             };
         }
+        cli.tls = profile.tls;
+        cli.doh = profile.doh;
         inherit!(
+            dot_port,
+            doh_port,
+            doq_port,
+            doh3_port,
             interface,
             edns,
             recursion_desired,

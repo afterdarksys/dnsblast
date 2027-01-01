@@ -19,12 +19,50 @@ pub struct Target {
     pub address: SocketAddr,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize, clap::ValueEnum)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    serde::Deserialize,
+    clap::ValueEnum,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Transport {
     Udp,
     Tcp,
     Both,
+    Dot,
+    Doh,
+    Doq,
+    Doh3,
+}
+impl Transport {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Udp => "udp",
+            Self::Tcp => "tcp",
+            Self::Both => "both",
+            Self::Dot => "dot",
+            Self::Doh => "doh",
+            Self::Doq => "doq",
+            Self::Doh3 => "doh3",
+        }
+    }
+    pub fn encrypted(self) -> bool {
+        matches!(self, Self::Dot | Self::Doh | Self::Doq | Self::Doh3)
+    }
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Dot | Self::Doq => 853,
+            Self::Doh | Self::Doh3 => 443,
+            _ => 53,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -36,6 +74,7 @@ pub enum RunLimit {
 #[derive(Debug, Clone)]
 pub struct RunConfig {
     pub targets: Vec<Target>,
+    pub secure: crate::secure::Options,
     pub names: Vec<Name>,
     pub record_types: Vec<RecordType>,
     pub interface: Option<String>,
@@ -104,7 +143,25 @@ impl RunConfig {
                 (mode, modes.to_vec(), cli.workers.unwrap_or(modes.len()))
             }
         };
-        let config = Self {
+        let mut secure = crate::secure::Options {
+            tls: cli.tls.clone(),
+            doh: cli.doh.clone(),
+            ..Default::default()
+        };
+        if let Some(value) = &cli.tls_server_name {
+            secure.tls.server_name = Some(value.clone());
+        }
+        if let Some(value) = &cli.tls_ca_file {
+            secure.tls.ca_file = Some(value.clone());
+        }
+        if let Some(value) = &cli.doh_path {
+            secure.doh.path = value.clone();
+        }
+        if let Some(value) = cli.doh_method {
+            secure.doh.method = value;
+        }
+        let mut config = Self {
+            secure,
             targets,
             names,
             record_types,
@@ -130,11 +187,57 @@ impl RunConfig {
             workers,
             seed: cli.seed,
         };
+        let modes = config.protocols();
+        for (target, raw) in config.targets.iter_mut().zip(&cli.servers) {
+            let explicit = raw
+                .split_once('=')
+                .and_then(|(_, s)| s.parse::<SocketAddr>().ok())
+                .map(|a| a.port());
+            let mut ports = std::collections::BTreeMap::new();
+            for &mode in &modes {
+                let override_port = match mode {
+                    Transport::Dot => cli.dot_port,
+                    Transport::Doh => cli.doh_port,
+                    Transport::Doq => cli.doq_port,
+                    Transport::Doh3 => cli.doh3_port,
+                    _ => None,
+                };
+                let port = override_port
+                    .or(explicit)
+                    .unwrap_or_else(|| mode.default_port());
+                if port == 0 {
+                    bail!("target port must be nonzero");
+                }
+                ports.insert(mode, port);
+            }
+            target.address.set_port(ports[&modes[0]]);
+            config.secure.ports.insert(target.label.clone(), ports);
+        }
         config.validate()?;
         Ok(config)
     }
 
+    pub fn protocols(&self) -> Vec<Transport> {
+        let mut protocols = Vec::new();
+        let modes = if self.worker_transports.is_empty() {
+            std::slice::from_ref(&self.transport)
+        } else {
+            &self.worker_transports
+        };
+        for &mode in modes {
+            if mode == Transport::Both {
+                protocols.extend([Transport::Udp, Transport::Tcp]);
+            } else {
+                protocols.push(mode);
+            }
+        }
+        protocols.sort_unstable();
+        protocols.dedup();
+        protocols
+    }
     pub fn validate(&self) -> Result<()> {
+        let modes = self.protocols();
+        self.secure.validate(&modes)?;
         self.thresholds.validate()?;
         if !self.edns && self.dnssec {
             bail!("DNSSEC requires EDNS");
@@ -154,7 +257,11 @@ impl RunConfig {
                 bail!("--concurrency must cover every dedicated transport thread");
             }
         }
-        if self.experimental_tcp_nodelay && self.transport == Transport::Udp {
+        if self.experimental_tcp_nodelay
+            && !modes
+                .iter()
+                .any(|p| matches!(p, Transport::Tcp | Transport::Dot | Transport::Doh))
+        {
             bail!("--experimental-tcp-nodelay requires TCP traffic");
         }
         if self.targets.is_empty() {

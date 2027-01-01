@@ -50,6 +50,7 @@ pub struct TargetResult {
     pub latency: LatencySummary,
     pub response_mbps: f64,
     pub qps: f64,
+    pub connections: BTreeMap<String, crate::secure::ConnectionStats>,
     pub by_transport: BTreeMap<String, TypeResult>,
     pub by_record_type: BTreeMap<String, TypeResult>,
 }
@@ -74,6 +75,7 @@ impl TargetResult {
             latency: empty_latency(),
             response_mbps: 0.0,
             qps,
+            connections: BTreeMap::new(),
             by_transport: BTreeMap::new(),
             by_record_type: BTreeMap::new(),
         }
@@ -83,6 +85,7 @@ impl TargetResult {
 pub struct Aggregate {
     total: Bucket,
     by_type: BTreeMap<RecordType, Bucket>,
+    session_latency: [Option<Bucket>; 2],
 }
 
 impl Aggregate {
@@ -94,6 +97,7 @@ impl Aggregate {
         Ok(Self {
             total: Bucket::new()?,
             by_type,
+            session_latency: [None, None],
         })
     }
 
@@ -148,7 +152,33 @@ impl Aggregate {
         }
     }
 
+    pub(crate) fn record_session_latency(&mut self, reused: bool, us: u64) -> Result<()> {
+        let slot = &mut self.session_latency[usize::from(reused)];
+        if slot.is_none() {
+            *slot = Some(Bucket::new()?);
+        }
+        slot.as_mut()
+            .unwrap()
+            .histogram
+            .record(us.clamp(1, MAX_LATENCY_US))?;
+        Ok(())
+    }
+
+    pub(crate) fn session_latency(&self, reused: bool) -> Option<LatencySummary> {
+        self.session_latency[usize::from(reused)]
+            .as_ref()
+            .map(Bucket::latency_summary)
+    }
+
     pub fn merge(&mut self, other: &Self) -> Result<()> {
+        for (slot, source) in self.session_latency.iter_mut().zip(&other.session_latency) {
+            if let Some(bucket) = source {
+                if slot.is_none() {
+                    *slot = Some(Bucket::new()?);
+                }
+                slot.as_mut().unwrap().merge(bucket)?;
+            }
+        }
         self.total.merge(&other.total)?;
         for (record_type, bucket) in &other.by_type {
             if let Some(ours) = self.by_type.get_mut(record_type) {
@@ -193,6 +223,7 @@ impl Aggregate {
             response_codes: self.total.response_codes,
             latency,
             qps,
+            connections: BTreeMap::new(),
             by_transport: BTreeMap::new(),
             by_record_type,
         }

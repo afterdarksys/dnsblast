@@ -151,3 +151,61 @@ fn transport_threads_accept_scalar_list_and_overrides() {
         assert_eq!(run(&args).status.code(), Some(2), "{args:?}");
     }
 }
+
+#[test]
+fn encrypted_endpoint_defaults_and_verification_options() {
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_dnsblast"))
+            .args(["--dry-run", "--config", "examples/encrypted.yaml"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = run(&[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cfg: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(cfg["transport"], "mixed");
+    assert_eq!(
+        cfg["secure"]["ports"]["fixture"],
+        serde_json::json!({"dot":853,"doh":443,"doq":853,"doh3":443})
+    );
+    let out = run(&[
+        "--server",
+        "v6=[::1]:9999",
+        "--doh3-port",
+        "4443",
+        "--tls-server-name",
+        "custom.test",
+        "--doh-method",
+        "get",
+    ]);
+    let cfg: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        cfg["secure"]["ports"]["v6"],
+        serde_json::json!({"dot":9999,"doh":9999,"doq":9999,"doh3":4443})
+    );
+    assert_eq!(cfg["secure"]["tls"]["server_name"], "custom.test");
+    assert_eq!(cfg["secure"]["doh"]["method"], "GET");
+    for args in [
+        ["--doh-path", "https://bad.test/"],
+        ["--dot-port", "0"],
+        ["--tls-server-name", "invalid name"],
+        ["--tls-ca-file", "does-not-exist.pem"],
+    ] {
+        assert_eq!(run(&args).status.code(), Some(2), "{args:?}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bad.yaml");
+    std::fs::write(&path,"servers: [lab=127.0.0.1]\nnames: [example.test]\ntransport: doq\ntls: {verify_certificate: false}").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_dnsblast"))
+        .args(["--dry-run", "--config"])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("verification cannot be disabled"));
+}

@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -34,6 +35,7 @@ pub struct ConfigSnapshot {
     pub recursion_desired: bool,
     pub thresholds: crate::config::Thresholds,
     pub transport: String,
+    pub secure: crate::secure::Options,
     pub worker_transports: Vec<Transport>,
     pub requests: Option<u64>,
     pub duration_ms: Option<u64>,
@@ -74,6 +76,7 @@ impl Drop for Dedicated {
 
 struct Plan {
     dedicated: Dedicated,
+    secure_clients: BTreeMap<String, BTreeMap<Transport, Arc<crate::secure::Settings>>>,
     settings: RunConfig,
     cycle: Vec<RecordType>,
 }
@@ -101,9 +104,27 @@ impl Plan {
             id / self.workers * dual_count(&self.worker_transports)
                 + dual_count(&self.worker_transports[..id % self.workers])
         };
-        DnsClient::new(mode, target.address)
+        let mut addr = target.address;
+        if let Some(port) = self
+            .secure
+            .ports
+            .get(&target.label)
+            .and_then(|ports| ports.get(&mode))
+        {
+            addr.set_port(*port);
+        }
+        let client = DnsClient::new(mode, addr)
             .start_with_tcp(dual_index % 2 == 1)
-            .with_nodelay(self.experimental_tcp_nodelay)
+            .with_nodelay(self.experimental_tcp_nodelay);
+        if let Some(settings) = self
+            .secure_clients
+            .get(&target.label)
+            .and_then(|clients| clients.get(&mode))
+        {
+            client.with_secure(Arc::clone(settings))
+        } else {
+            client
+        }
     }
 
     fn indices<'a>(
@@ -134,6 +155,12 @@ impl std::ops::Deref for Plan {
 
 pub async fn run(config: RunConfig) -> Result<RunResult> {
     config.validate()?;
+    // Session tickets must stay local to the benchmark target and protocol.
+    let protocols = config.protocols();
+    let mut secure_clients = BTreeMap::new();
+    for target in &config.targets {
+        secure_clients.insert(target.label.clone(), config.secure.clients(&protocols)?);
+    }
     let mut dedicated = Dedicated::default();
     for (id, mode) in config.worker_transports.iter().enumerate() {
         dedicated.0.push(
@@ -161,6 +188,7 @@ pub async fn run(config: RunConfig) -> Result<RunResult> {
     let barrier = Arc::new(Barrier::new(config.targets.len() + 1));
     let config = Arc::new(Plan {
         dedicated,
+        secure_clients,
         cycle: config.type_cycle(),
         settings: config,
     });
@@ -193,6 +221,14 @@ pub async fn run(config: RunConfig) -> Result<RunResult> {
     }
     for result in &results {
         failures.extend(config.thresholds.check(result));
+        for (mode, stats) in &result.connections {
+            if stats.setup_attempts > 0 && result.by_transport[mode].responses == 0 {
+                failures.push(format!(
+                    "{}: {mode} produced no valid replies",
+                    result.target.label
+                ));
+            }
+        }
         if let RunLimit::Requests(expected) = config.limit
             && expected != result.attempts
         {
@@ -223,17 +259,24 @@ async fn run_target(
     run_warmup(&target, &config, Arc::clone(&cancelled)).await;
     let next_index = Arc::new(AtomicU64::new(0));
     let shard_count = config.workers.min(config.concurrency).max(1);
+    let protocols = config.protocols();
     let shards = (0..shard_count)
-        .map(|_| {
-            let buckets = match config.transport {
-                Transport::Udp => [Some(Aggregate::new(&config.record_types)?), None],
-                Transport::Tcp => [None, Some(Aggregate::new(&config.record_types)?)],
-                Transport::Both => [
-                    Some(Aggregate::new(&config.record_types)?),
-                    Some(Aggregate::new(&config.record_types)?),
-                ],
-            };
-            Ok(Arc::new(buckets.map(|bucket| bucket.map(Mutex::new))))
+        .map(|id| {
+            let mut shard = Shard::new();
+            let mode = config
+                .worker_transports
+                .get(id)
+                .copied()
+                .unwrap_or(config.transport);
+            for &protocol in &protocols {
+                if mode == protocol
+                    || (mode == Transport::Both
+                        && matches!(protocol, Transport::Udp | Transport::Tcp))
+                {
+                    shard.insert(protocol, Mutex::new(Aggregate::new(&config.record_types)?));
+                }
+            }
+            Ok(Arc::new(shard))
         })
         .collect::<Result<Vec<_>>>();
     // All targets must reach the barrier even if histogram setup fails.
@@ -265,9 +308,14 @@ async fn run_target(
         );
     }
 
+    let mut connections = BTreeMap::<String, crate::secure::ConnectionStats>::new();
     while let Some(joined) = workers.join_next().await {
         match joined {
-            Ok(Ok(())) => {}
+            Ok(Ok(Some((mode, stats)))) => connections
+                .entry(mode.label().into())
+                .or_default()
+                .merge(stats),
+            Ok(Ok(None)) => {}
             Ok(Err(error)) => eprintln!("dnsblast: worker for {} failed: {error:#}", target.label),
             Err(error) => eprintln!("dnsblast: worker task for {} failed: {error}", target.label),
         }
@@ -275,23 +323,27 @@ async fn run_target(
     let elapsed = started.elapsed();
     let mut aggregate = Aggregate::new(&config.record_types)?;
     let mut by_transport = std::collections::BTreeMap::new();
-    for (slot, label) in ["udp", "tcp"].into_iter().enumerate() {
-        if shards[0][slot].is_none() {
-            continue;
-        }
+    for mode in protocols {
+        let label = mode.label();
         let mut protocol = Aggregate::new(&config.record_types)?;
         for shard in &shards {
-            let bucket = shard[slot]
-                .as_ref()
-                .expect("configured protocol")
+            let Some(bucket) = shard.get(&mode) else {
+                continue;
+            };
+            let bucket = bucket
                 .lock()
                 .map_err(|_| anyhow::anyhow!("aggregation shard was poisoned"))?;
             protocol.merge(&bucket)?;
+        }
+        if let Some(stats) = connections.get_mut(label) {
+            stats.first_query_latency = protocol.session_latency(false);
+            stats.reused_query_latency = protocol.session_latency(true);
         }
         by_transport.insert(label.to_owned(), protocol.summary(elapsed));
         aggregate.merge(&protocol)?;
     }
     let mut result = aggregate.finish(target, elapsed);
+    result.connections = connections;
     result.by_transport = by_transport;
     Ok(result)
 }
@@ -328,7 +380,7 @@ async fn run_warmup(target: &Target, config: &Arc<Plan>, cancelled: Arc<AtomicBo
                         }
                     }
                     let (name, record_type) = select_query(&config, index);
-                    let id = transaction_id(config.seed, worker_id, index);
+                    let id = client.query_id(transaction_id(config.seed, worker_id, index));
                     if let Ok(query) = encode_query(
                         id,
                         name,
@@ -351,7 +403,7 @@ async fn run_warmup(target: &Target, config: &Arc<Plan>, cancelled: Arc<AtomicBo
     while workers.join_next().await.is_some() {}
 }
 
-type Shard = [Option<Mutex<Aggregate>>; 2];
+type Shard = BTreeMap<Transport, Mutex<Aggregate>>;
 
 async fn run_worker(
     worker_id: usize,
@@ -361,7 +413,7 @@ async fn run_worker(
     cancelled: Arc<AtomicBool>,
     shard: Arc<Shard>,
     started: Instant,
-) -> Result<()> {
+) -> Result<Option<(Transport, crate::secure::ConnectionStats)>> {
     let mut client = config.client(worker_id, &target);
     for index in config.indices(
         worker_id,
@@ -400,9 +452,10 @@ async fn run_worker(
         }
 
         let (name, record_type) = select_query(&config, index);
-        let id = transaction_id(config.seed, worker_id, index);
-        let slot = usize::from(client.next_transport() == Transport::Tcp);
-        let aggregate = shard[slot].as_ref().expect("configured protocol");
+        let id = client.query_id(transaction_id(config.seed, worker_id, index));
+        let aggregate = shard
+            .get(&client.next_transport())
+            .expect("configured protocol");
         let query = match encode_query(
             id,
             name,
@@ -421,6 +474,7 @@ async fn run_worker(
             }
         };
         let sent = query.len() as u64;
+        let reused = client.reusing_session();
         let query_started = Instant::now();
         match timeout(config.timeout, client.exchange_buffered(&query)).await {
             Err(_) => {
@@ -443,20 +497,23 @@ async fn run_worker(
                         .elapsed()
                         .as_micros()
                         .min(u128::from(u64::MAX)) as u64;
-                    aggregate
+                    let mut bucket = aggregate
                         .lock()
-                        .map_err(|_| anyhow::anyhow!("aggregation shard was poisoned"))?
-                        .record_response(
-                            record_type,
-                            latency_us,
-                            sent,
-                            response.len() as u64,
-                            &observation.response_code,
-                            observation.truncated,
-                            observation.authenticated_data,
-                            observation.dnssec_records,
-                            observation.rrsig_response,
-                        )
+                        .map_err(|_| anyhow::anyhow!("aggregation shard was poisoned"))?;
+                    if let Some(reused) = reused {
+                        bucket.record_session_latency(reused, latency_us)?;
+                    }
+                    bucket.record_response(
+                        record_type,
+                        latency_us,
+                        sent,
+                        response.len() as u64,
+                        &observation.response_code,
+                        observation.truncated,
+                        observation.authenticated_data,
+                        observation.dnssec_records,
+                        observation.rrsig_response,
+                    )
                 }
                 Err(_) => {
                     client.invalidate_last();
@@ -474,7 +531,7 @@ async fn run_worker(
             client.invalidate_last();
         }
     }
-    Ok(())
+    Ok(client.stats())
 }
 
 async fn sleep_until_cancelled(due: TokioInstant, cancelled: &AtomicBool) {
@@ -525,10 +582,13 @@ impl From<&RunConfig> for ConfigSnapshot {
                 .copied()
                 .map(record_type_label)
                 .collect(),
-            transport: match config.transport {
-                crate::config::Transport::Udp => "udp",
-                crate::config::Transport::Tcp => "tcp",
-                Transport::Both => "both",
+            secure: config.secure.clone(),
+            transport: if config.protocols().len() > 1
+                && config.protocols().iter().any(|mode| mode.encrypted())
+            {
+                "mixed"
+            } else {
+                config.transport.label()
             }
             .to_owned(),
             worker_transports: config.worker_transports.clone(),
